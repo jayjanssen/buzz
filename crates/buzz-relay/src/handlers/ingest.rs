@@ -4347,6 +4347,7 @@ async fn ingest_event_in_mode(
             labels: &create.labels,
             unlisted: create.unlisted,
             admin_adds: create.admin_adds,
+            membership_authority: None,
             members: &create.members,
         };
         match state
