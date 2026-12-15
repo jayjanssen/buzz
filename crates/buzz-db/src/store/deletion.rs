@@ -11018,6 +11018,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 Scope::Channel(community, channel),
                 &event,
                 nostr::Timestamp::now().as_secs(),
+                crate::membership_authority::test_policy(),
             )
             .await
         }
