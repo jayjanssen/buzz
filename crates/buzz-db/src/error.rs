@@ -188,6 +188,10 @@ pub enum DbError {
     /// Operator before demoting or deleting the current one.
     #[error("operation would remove the last relay operator")]
     LastOperator,
+
+    /// An operator command step was refused; see the refusal for why.
+    #[error("operator command refused: {0}")]
+    OperatorCommand(crate::store::operator_commands::CommandRefusal),
 }
 
 impl DbError {
@@ -474,6 +478,7 @@ impl DatastoreSpanError for DbError {
             E::InvalidTimestamp(_) => "invalid_timestamp",
             E::CreatedAtFloorRejected => "created_at_floor_rejected",
             E::LastOperator => "last_operator",
+            E::OperatorCommand(_) => "operator_command",
         }
     }
 
