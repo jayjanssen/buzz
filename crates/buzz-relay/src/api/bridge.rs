@@ -9833,7 +9833,7 @@ pub(crate) mod postgres_tests {
                 );
                 let community = state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community")
                     .id;
@@ -9842,14 +9842,14 @@ pub(crate) mod postgres_tests {
                 for keys in [&owner, &agent] {
                     state
                         .db
-                        .ensure_user(community, keys.public_key().as_bytes())
+                        .ensure_user(Scope::Home(community), keys.public_key().as_bytes())
                         .await
                         .expect("ensure owner and moderator-agent users");
                 }
                 state
                     .db
                     .add_relay_member(
-                        community,
+                        Scope::Home(community),
                         &owner.public_key().to_hex(),
                         "member",
                         None,
@@ -9861,7 +9861,7 @@ pub(crate) mod postgres_tests {
                 state
                     .db
                     .add_relay_member(
-                        community,
+                        Scope::Home(community),
                         &agent.public_key().to_hex(),
                         "admin",
                         None,
@@ -9876,7 +9876,7 @@ pub(crate) mod postgres_tests {
                     assert!(state
                         .db
                         .set_agent_owner_for_authorization(
-                            community,
+                            Scope::Home(community),
                             agent.public_key().as_bytes(),
                             owner.public_key().as_bytes(),
                         )
@@ -9885,7 +9885,7 @@ pub(crate) mod postgres_tests {
                 }
                 let linked_owner = state
                     .db
-                    .get_agent_channel_policy(community, agent.public_key().as_bytes())
+                    .get_agent_channel_policy(Scope::Home(community), agent.public_key().as_bytes())
                     .await
                     .expect("read agent owner link")
                     .and_then(|(_, owner)| owner);
@@ -9900,7 +9900,7 @@ pub(crate) mod postgres_tests {
                     state
                         .db
                         .ban_community_member(
-                            community,
+                            Scope::Home(community),
                             owner.public_key().as_bytes(),
                             issuer.public_key().as_bytes(),
                             None,
