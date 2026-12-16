@@ -168,6 +168,31 @@ pub(super) async fn set_deletion_state(pool: &PgPool, community: Uuid, state: &s
     tx.commit().await.unwrap();
 }
 
+/// The two moderation tables hold NULL channels from before the home id. The
+/// NOT NULL contract refuses them, so an upgrade repairs them first: migrate
+/// to the last migration before the contract, store the home id where a row
+/// has no channel (the `moderation.home_channel.v1` backfill has its own
+/// tests), then finish the migrations.
+async fn migrate_after_moderation_backfill(pool: &PgPool) {
+    crate::migration::run_migrations_through(pool, 20261209192103)
+        .await
+        .unwrap();
+    backfill_moderation_home_channel(pool).await;
+    crate::migration::run_migrations(pool).await.unwrap();
+}
+
+async fn backfill_moderation_home_channel(pool: &PgPool) {
+    for table in ["moderation_reports", "moderation_actions"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET channel_id = '00000000-0000-0000-0000-000000000000'::uuid \
+             WHERE channel_id IS NULL"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn legacy_fixture() -> (PgPool, Vec<LegacyInviteCase>) {
     let pool = PgPool::connect(&crate::test_support::database_url())
         .await
@@ -456,6 +481,20 @@ async fn assert_admission_column(pool: &PgPool) {
         revoked,
         Some(("timestamp with time zone".into(), "YES".into(), None))
     );
+    let expires: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT data_type, is_nullable, column_default \
+         FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'relay_invites' \
+           AND column_name = 'expires_at'",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        expires,
+        Some(("timestamp with time zone".into(), "YES".into(), None)),
+        "a NULL expires_at is a never-expiring invite"
+    );
 }
 
 async fn assert_repaired_and_fenced(pool: &PgPool, cases: &[LegacyInviteCase]) {
@@ -491,12 +530,15 @@ async fn assert_repaired_and_fenced(pool: &PgPool, cases: &[LegacyInviteCase]) {
 }
 
 async fn apply_pgschema_to_existing_database(pool: &PgPool) {
-    // The pinned migration history has retired triggers on partitioned
-    // parents (events, delivery_log), including the floor trigger 0089 and
-    // the roster trigger 0095 drop, and auto-named deletion-request checks
-    // that the desired schema replaces. pgschema orders child-trigger drops
-    // before their parent (Postgres refuses with 2BP01) and schedules a
-    // replacement check before dropping its same-named copy.
+    // The pinned migration history has retired triggers on the partitioned
+    // events parent, including the floor trigger 0089 and the roster trigger
+    // 0095 drop, and auto-named deletion-request checks that the desired
+    // schema replaces. pgschema orders child-trigger drops before their
+    // parent (Postgres refuses with 2BP01) and schedules a replacement check
+    // before dropping its same-named copy. It also drops the fence function
+    // before the delivery tables whose triggers still use it, so drop those
+    // tables first, as a deployment applies migration 20261209173346 before pgschema
+    // (docs/database.md Rule 5).
     // Remove only those stale objects in this disposable fixture; pgschema
     // still applies desired state; historical repair is a separate reviewed
     // operation after deployment.
@@ -508,7 +550,7 @@ async fn apply_pgschema_to_existing_database(pool: &PgPool) {
          DROP TRIGGER IF EXISTS events_created_at_floor ON events; \
          DROP TRIGGER IF EXISTS community_write_fence_events ON events; \
          DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events; \
-         DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log; \
+         DROP TABLE IF EXISTS delivery_log, subscriptions; \
          ALTER TABLE community_deletion_requests \
              DROP CONSTRAINT IF EXISTS community_deletion_requests_check1; \
          ALTER TABLE community_deletion_requests \
@@ -584,7 +626,7 @@ async fn apply_pgschema_to_existing_database(pool: &PgPool) {
 #[ignore = "requires Postgres"]
 async fn migration_schema_backfill_repairs_retained_restrictions_and_ignores_audit_only_history() {
     let (pool, cases) = legacy_fixture().await;
-    crate::migration::run_migrations(&pool).await.unwrap();
+    migrate_after_moderation_backfill(&pool).await;
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=75 AND success)"
     )
@@ -658,7 +700,7 @@ async fn migration_schema_backfill_repairs_retained_restrictions_and_ignores_aud
 async fn migration_schema_legacy_claim_lazily_revokes_history_after_a_fenced_community_reactivates()
 {
     let (pool, cases) = legacy_fixture().await;
-    crate::migration::run_migrations(&pool).await.unwrap();
+    migrate_after_moderation_backfill(&pool).await;
     run_invite_repair_script().await;
 
     let community = cases[1].community;
@@ -757,6 +799,15 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
     .execute(&pool)
     .await
     .unwrap();
+    // The desired state declares NOT NULL, so the backfill comes first. The
+    // old foreign keys, which migration 0102 drops, refuse the home id.
+    for fk in [
+        "ALTER TABLE moderation_reports DROP CONSTRAINT IF EXISTS moderation_reports_community_id_channel_id_fkey",
+        "ALTER TABLE moderation_actions DROP CONSTRAINT IF EXISTS moderation_actions_community_id_channel_id_fkey",
+    ] {
+        sqlx::raw_sql(fk).execute(&pool).await.unwrap();
+    }
+    backfill_moderation_home_channel(&pool).await;
     apply_pgschema_to_existing_database(&pool).await;
     assert_admission_column(&pool).await;
     assert_join_role_preserved(&pool, cases[0].community).await;
@@ -804,10 +855,18 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
 async fn migration_schema_repaired_marker_survives_reconnect_and_timeout_expires_without_revocation(
 ) {
     let (pool, cases) = legacy_fixture().await;
-    crate::migration::run_migrations(&pool).await.unwrap();
+    let community = CommunityId::from_uuid(cases[8].community);
+    let issuer = [1u8; 32];
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'admin')")
+        .bind(community.as_uuid())
+        .bind(hex::encode(issuer))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    migrate_after_moderation_backfill(&pool).await;
     run_invite_repair_script().await;
 
-    let community = CommunityId::from_uuid(cases[8].community);
     let token_hash = [9u8; 32];
     let legacy_admission: bool = sqlx::query_scalar(
         "SELECT legacy_admission FROM relay_invites \
@@ -841,7 +900,6 @@ async fn migration_schema_repaired_marker_survives_reconnect_and_timeout_expires
         "repaired marker is persisted in the database"
     );
 
-    let issuer = [1u8; 32];
     crate::moderation::timeout_member(
         &pool,
         community,
@@ -916,7 +974,7 @@ async fn migration_schema_repaired_marker_survives_reconnect_and_timeout_expires
 #[ignore = "requires Postgres"]
 async fn invite_repair_revokes_new_protocol_invites_for_active_bans() {
     let (pool, community, issuer, claimant) = super::revocation_postgres_tests::fixture().await;
-    let invite = mint_relay_invite(&pool, community, &issuer, 3600, None)
+    let invite = mint_relay_invite(&pool, community, &issuer, InviteExpiry::After(3600), None)
         .await
         .unwrap();
     sqlx::query(
@@ -1199,4 +1257,126 @@ async fn invite_repair_waits_for_deletion_transition_before_clearing_legacy_mark
         revoked && !legacy,
         "active community is repaired on the next run"
     );
+}
+
+/// Version of `0112_relay_invites_optional_expiry.sql`.
+const OPTIONAL_EXPIRY_MIGRATION: i64 = 112;
+
+async fn invite_rows(
+    pool: &PgPool,
+) -> Vec<(
+    Uuid,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    i32,
+    Option<i32>,
+)> {
+    sqlx::query_as(
+        "SELECT id, expires_at, revoked_at, use_count, max_uses \
+         FROM relay_invites ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn claim_outcome(pool: &PgPool, community: CommunityId, code: &str) -> ClaimOutcome {
+    claim_relay_invite(
+        pool,
+        community,
+        &hash_v2_code(code),
+        &hex::encode(rand::random::<[u8; 32]>()),
+        None,
+        &nostr::Keys::generate(),
+    )
+    .await
+    .unwrap()
+    .outcome
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn migration_schema_optional_expiry_keeps_populated_invites_and_admits_permanent_ones() {
+    let (pool, _scratch) = crate::test_support::ScratchDb::migrated_through(
+        &crate::test_support::database_url(),
+        "invite_optional_expiry",
+        OPTIONAL_EXPIRY_MIGRATION - 1,
+    )
+    .await;
+    let community = Uuid::new_v4();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community)
+        .bind(format!("optional-expiry-{community}.example"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let community = CommunityId::from_uuid(community);
+    let issuer = hex::encode([1u8; 32]);
+    let mint = |max_uses| {
+        crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &issuer,
+            InviteExpiry::After(3600),
+            max_uses,
+        )
+    };
+    let finite = mint(Some(5)).await.unwrap();
+    let revoked = mint(None).await.unwrap();
+    let exhausted = mint(Some(1)).await.unwrap();
+    sqlx::query("UPDATE relay_invites SET revoked_at = now() WHERE id = $1")
+        .bind(revoked.invite_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Seed the exhausted row in the historical schema. The current claim
+    // writer uses columns added after this schema version.
+    sqlx::query("UPDATE relay_invites SET use_count = max_uses WHERE id = $1")
+        .bind(exhausted.invite_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = invite_rows(&pool).await;
+
+    crate::migration::run_migrations(&pool).await.unwrap();
+    assert_admission_column(&pool).await;
+    assert_eq!(
+        invite_rows(&pool).await,
+        before,
+        "the migration rewrites no rows"
+    );
+
+    assert!(matches!(
+        claim_outcome(&pool, community, &finite.code).await,
+        ClaimOutcome::Joined { .. }
+    ));
+    assert_eq!(
+        claim_outcome(&pool, community, &revoked.code).await,
+        ClaimOutcome::Revoked
+    );
+    assert_eq!(
+        claim_outcome(&pool, community, &exhausted.code).await,
+        ClaimOutcome::Exhausted
+    );
+
+    let permanent = crate::test_support::mint_issued_invite(
+        &pool,
+        community,
+        &issuer,
+        InviteExpiry::Never,
+        None,
+    )
+    .await
+    .unwrap();
+    let stored: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT expires_at FROM relay_invites WHERE id = $1")
+            .bind(permanent.invite_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None);
+    assert!(matches!(
+        claim_outcome(&pool, community, &permanent.code).await,
+        ClaimOutcome::Joined { .. }
+    ));
 }
